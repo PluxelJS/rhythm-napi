@@ -11,14 +11,14 @@ peerDependencyRules:
 
 catalogs:
   build:
-    vite-plus: 1.4.0
+    vite-plus: 1.12.0
   test:
-    vitest: 5.0.5
+    vitest: 5.1.2
   tooling:
-    '@napi-rs/cli': ^3.10.12
-    '@types/node': ^26.6.6
-    pncat: ^0.13.4
-    typescript: ^7.0.2
+    '@napi-rs/cli': ^3.13.0
+    '@types/node': ^26.6.12
+    pncat: ^0.15.0
+    typescript: ^7.1.2
 
 minimumReleaseAgeExclude:
   - '@napi-rs/cli@3.10.12'
