@@ -243,7 +243,16 @@ pub fn to_stereo_interleaved(input: &[f32], channels: u16, output: &mut Vec<f32>
 
 pub fn apply_gain_in_place(samples: &mut [f32], gain: f32) {
     for sample in samples {
-        *sample = (*sample * gain).clamp(-1.0, 1.0);
+        if !sample.is_finite() {
+            *sample = 0.0;
+        } else {
+            let scaled = *sample * gain;
+            *sample = if scaled.is_nan() {
+                0.0
+            } else {
+                scaled.clamp(-1.0, 1.0)
+            };
+        }
     }
 }
 
@@ -262,7 +271,18 @@ pub fn amplitude_to_dbfs(amplitude: f32) -> f32 {
 
 pub fn apply_gain_with_soft_limit_in_place(samples: &mut [f32], gain: f32) {
     for sample in samples {
-        *sample = soft_limit_sample(*sample * gain);
+        if !sample.is_finite() {
+            *sample = 0.0;
+        } else {
+            let scaled = *sample * gain;
+            *sample = if scaled.is_finite() {
+                soft_limit_sample(scaled)
+            } else if scaled.is_nan() {
+                0.0
+            } else {
+                scaled.signum()
+            };
+        }
     }
 }
 
@@ -323,6 +343,9 @@ fn select_replay_gain(
 
 #[must_use]
 pub fn soft_limit_sample(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
     const KNEE_START: f32 = 0.95;
     const KNEE_WIDTH: f32 = 1.0 - KNEE_START;
 
@@ -370,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn unity_gain_preserves_normalized_pcm_and_still_clamps_over_range_input() {
+    fn unity_gain_preserves_normalized_pcm_and_sanitizes_non_finite_samples() {
         let config = VolumeConfig::default();
         let mut normalized = vec![-1.0, -0.25, 0.0, 0.5, 1.0];
         let expected = normalized.clone();
@@ -381,10 +404,21 @@ mod tests {
         config.apply_in_place(&mut over_range);
         assert_eq!(over_range, vec![1.0, -1.0]);
 
-        let mut non_finite = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let mut non_finite = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
         config.apply_in_place(&mut non_finite);
-        assert!(non_finite[0].is_nan());
-        assert_eq!(&non_finite[1..], &[1.0, -1.0]);
+        assert_eq!(non_finite, vec![0.0, 0.0, 0.0, 0.5]);
+
+        let boosted = VolumeConfig {
+            extra_gain_db: 6.0,
+            ..VolumeConfig::default()
+        };
+        let mut boosted_non_finite = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        boosted.apply_in_place(&mut boosted_non_finite);
+        assert_eq!(&boosted_non_finite[..3], &[0.0, 0.0, 0.0]);
+        assert!(boosted_non_finite[3] > 0.45 && boosted_non_finite[3] <= 1.0);
+        assert_eq!(soft_limit_sample(f32::NAN), 0.0);
+        assert_eq!(soft_limit_sample(f32::INFINITY), 0.0);
+        assert_eq!(soft_limit_sample(f32::NEG_INFINITY), 0.0);
     }
 
     #[test]

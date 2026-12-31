@@ -369,8 +369,13 @@ mod rubato_backend {
             let resampler = self.resampler.as_mut().ok_or_else(|| {
                 MusicStreamError::Internal("rubato resampler was not initialized".to_owned())
             })?;
+            let stride = target_channels.max(channels);
             let output_frames_next = resampler.output_frames_next();
-            output.resize(output_frames_next * target_channels.max(channels), 0.0);
+            let output_capacity = resampler.output_frames_max().max(output_frames_next) * stride;
+            if output.capacity() < output_capacity {
+                output.reserve_exact(output_capacity - output.len());
+            }
+            output.resize(output_frames_next * stride, 0.0);
 
             let input_adapter = InterleavedSlice::new(
                 &self.pending_input[self.pending_input_start..],
@@ -582,7 +587,27 @@ mod rubato_backend {
                 }
             };
 
-            assert_eq!(drain(1, mono), drain(2, stereo));
+            let mono_first = drain(1, mono);
+            let duplicate_stereo = drain(2, stereo);
+            assert_eq!(mono_first.len(), duplicate_stereo.len());
+            // SIMD reduction order can differ by ~1-2 f32 ULPs between 1-channel and 2-channel
+            // resampling paths in rubato >= 5.2; verify exact stereo symmetry and tight parity.
+            assert!(
+                mono_first
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|frame| frame[0] == frame[1])
+            );
+            let max_diff = mono_first
+                .iter()
+                .zip(duplicate_stereo.iter())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff <= 1e-6,
+                "expected mono-first resampling to match duplicate stereo within 1e-6, got max_diff={max_diff}"
+            );
         }
 
         #[test]

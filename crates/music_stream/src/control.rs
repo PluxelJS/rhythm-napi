@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -33,20 +33,20 @@ impl PauseGate {
     }
 
     pub(crate) fn pause(&self) {
-        let _guard = self.blocking_lock.lock().expect("pause gate lock poisoned");
+        let _guard = self.blocking_lock.lock();
         self.paused.store(true, Ordering::Release);
         self.async_state.send_replace(true);
     }
 
     pub(crate) fn resume(&self) {
-        let _guard = self.blocking_lock.lock().expect("pause gate lock poisoned");
+        let _guard = self.blocking_lock.lock();
         self.paused.store(false, Ordering::Release);
         self.async_state.send_replace(false);
         self.blocking_changed.notify_all();
     }
 
     pub(crate) fn wake_blocking(&self) {
-        let _guard = self.blocking_lock.lock().expect("pause gate lock poisoned");
+        let _guard = self.blocking_lock.lock();
         self.blocking_changed.notify_all();
     }
 
@@ -83,16 +83,13 @@ impl PauseGate {
     }
 
     pub(crate) fn wait_blocking(&self, cancellation: &CancellationToken) -> bool {
-        let mut guard = self.blocking_lock.lock().expect("pause gate lock poisoned");
+        let mut guard = self.blocking_lock.lock();
         while self.paused.load(Ordering::Acquire) {
             if cancellation.is_cancelled() {
                 return false;
             }
-            let (next, _) = self
-                .blocking_changed
-                .wait_timeout(guard, BLOCKING_CANCELLATION_FALLBACK)
-                .expect("pause gate lock poisoned");
-            guard = next;
+            self.blocking_changed
+                .wait_for(&mut guard, BLOCKING_CANCELLATION_FALLBACK);
         }
         !cancellation.is_cancelled()
     }

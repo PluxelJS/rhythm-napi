@@ -1,8 +1,9 @@
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::{Condvar, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -73,16 +74,13 @@ pub(super) fn growing_spool(
 
 impl GrowingSpoolWriter {
     pub(super) async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.file
-            .as_mut()
-            .expect("growing spool writer already finished")
-            .write_all(bytes)
-            .await?;
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .expect("growing spool lock poisoned");
+        let Some(file) = self.file.as_mut() else {
+            return Err(std::io::Error::other(
+                "growing spool writer already finished",
+            ));
+        };
+        file.write_all(bytes).await?;
+        let mut state = self.inner.state.lock();
         state.available_bytes = state
             .available_bytes
             .saturating_add(bytes.len().try_into().unwrap_or(u64::MAX));
@@ -94,22 +92,14 @@ impl GrowingSpoolWriter {
         if let Some(mut file) = self.file.take() {
             file.flush().await?;
         }
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .expect("growing spool lock poisoned");
+        let mut state = self.inner.state.lock();
         state.terminal = Some(SpoolTerminal::Complete);
         self.inner.changed.notify_all();
         Ok(())
     }
 
     pub(super) fn fail(&mut self, message: impl Into<String>) {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .expect("growing spool lock poisoned");
+        let mut state = self.inner.state.lock();
         if state.terminal.is_none() {
             state.terminal = Some(SpoolTerminal::Failed(message.into()));
             self.inner.changed.notify_all();
@@ -134,10 +124,7 @@ impl GrowingSpool {
         let cancellation_watcher = tokio::runtime::Handle::try_current().ok().map(|runtime| {
             runtime.spawn(async move {
                 watcher_cancellation.cancelled().await;
-                let _state = watcher_inner
-                    .state
-                    .lock()
-                    .expect("growing spool lock poisoned");
+                let _state = watcher_inner.state.lock();
                 watcher_inner.changed.notify_all();
             })
         });
@@ -161,26 +148,22 @@ impl GrowingSpoolReader {
         if let Some(observer) = &self.wait_observer {
             observer.before_wait();
         }
-        let result = loop {
-            if self.cancellation.is_cancelled() {
-                break Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "growing spool reader cancelled",
-                ));
+        let result = {
+            let mut state = self.inner.state.lock();
+            loop {
+                if self.cancellation.is_cancelled() {
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "growing spool reader cancelled",
+                    ));
+                }
+                if self.position < state.available_bytes || state.terminal.is_some() {
+                    break Ok(());
+                }
+                self.inner
+                    .changed
+                    .wait_for(&mut state, BLOCKING_CANCELLATION_FALLBACK);
             }
-            let state = self
-                .inner
-                .state
-                .lock()
-                .expect("growing spool lock poisoned");
-            if self.position < state.available_bytes || state.terminal.is_some() {
-                break Ok(());
-            }
-            let (_state, _) = self
-                .inner
-                .changed
-                .wait_timeout(state, BLOCKING_CANCELLATION_FALLBACK)
-                .expect("growing spool lock poisoned");
         };
         if let Some(observer) = &self.wait_observer {
             observer.after_wait();
@@ -204,11 +187,7 @@ impl Read for GrowingSpoolReader {
         }
         loop {
             let (available_bytes, terminal) = {
-                let state = self
-                    .inner
-                    .state
-                    .lock()
-                    .expect("growing spool lock poisoned");
+                let state = self.inner.state.lock();
                 let terminal = match state.terminal.as_ref() {
                     Some(SpoolTerminal::Complete) => Some(Ok(())),
                     Some(SpoolTerminal::Failed(message)) => Some(Err(message.clone())),

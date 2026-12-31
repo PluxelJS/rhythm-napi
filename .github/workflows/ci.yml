@@ -51,7 +51,7 @@ jobs:
       checkout_ref: ${{ github.sha }}
 
   test-bindings:
-    name: Test ${{ matrix.settings.target }} on Node 24 and Node 20 runtime
+    name: Test ${{ matrix.settings.target }} on Node 26 and Node 20 runtime
     needs: build-bindings
     runs-on: ${{ matrix.settings.host }}
     timeout-minutes: 15
@@ -72,7 +72,7 @@ jobs:
           install: true
           cache: true
           # Install the tools used to test the prebuilt bindings.
-          install_args: node npm pnpm viteplus
+          install_args: node npm pnpm github:voidzero-dev/vite-plus
           cache_key_prefix: mise-v1-${{ matrix.settings.architecture }}
       - name: Install dependencies
         run: vp install --frozen-lockfile

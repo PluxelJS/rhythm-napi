@@ -5,10 +5,11 @@ use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
+use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -187,15 +188,13 @@ impl SourceDownloadRegistry {
         }
     }
 
-    pub(crate) fn diagnostics(&self) -> Result<(usize, usize)> {
-        let flights = self.flights.lock().map_err(|_| {
-            MusicStreamError::Internal("source download registry poisoned".to_owned())
-        })?;
+    pub(crate) fn diagnostics(&self) -> (usize, usize) {
+        let flights = self.flights.lock();
         let live = flights
             .values()
             .filter(|flight| flight.strong_count() > 0)
             .count();
-        Ok((flights.len(), live))
+        (flights.len(), live)
     }
 }
 
@@ -286,10 +285,7 @@ impl SharedUrlFlight {
         current: bool,
     ) -> Option<SharedUrlSubscription> {
         let subscriber_id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
-        let mut subscribers = self
-            .subscribers
-            .lock()
-            .expect("shared URL subscriber lock poisoned");
+        let mut subscribers = self.subscribers.lock();
         if subscribers.closed {
             return None;
         }
@@ -305,10 +301,7 @@ impl SharedUrlFlight {
     }
 
     fn set_paused(&self, subscriber_id: u64, paused: bool) {
-        let mut subscribers = self
-            .subscribers
-            .lock()
-            .expect("shared URL subscriber lock poisoned");
+        let mut subscribers = self.subscribers.lock();
         if let Some(state) = subscribers.subscribers.get_mut(&subscriber_id) {
             state.paused = paused;
         }
@@ -317,10 +310,7 @@ impl SharedUrlFlight {
     }
 
     fn promote_to_current(&self, subscriber_id: u64) {
-        let mut subscribers = self
-            .subscribers
-            .lock()
-            .expect("shared URL subscriber lock poisoned");
+        let mut subscribers = self.subscribers.lock();
         if let Some(state) = subscribers.subscribers.get_mut(&subscriber_id) {
             state.current = true;
         }
@@ -330,10 +320,7 @@ impl SharedUrlFlight {
 
     fn unsubscribe(&self, subscriber_id: u64) {
         let should_cancel = {
-            let mut subscribers = self
-                .subscribers
-                .lock()
-                .expect("shared URL subscriber lock poisoned");
+            let mut subscribers = self.subscribers.lock();
             subscribers.subscribers.remove(&subscriber_id);
             if subscribers.subscribers.is_empty() {
                 subscribers.closed = true;
@@ -350,10 +337,7 @@ impl SharedUrlFlight {
     }
 
     fn apply_aggregate_state(&self) {
-        let subscribers = self
-            .subscribers
-            .lock()
-            .expect("shared URL subscriber lock poisoned");
+        let subscribers = self.subscribers.lock();
         let any_active = subscribers
             .subscribers
             .values()
@@ -380,9 +364,7 @@ impl SharedUrlFlight {
 impl Drop for SharedUrlFlight {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        if let Ok(task) = self.task.get_mut()
-            && let Some(task) = task.take()
-        {
+        if let Some(task) = self.task.get_mut().take() {
             task.worker_abort.abort();
             task.supervisor.abort();
         }
@@ -493,7 +475,7 @@ impl TempArtifactCleanup {
     }
 
     fn shrink_quota_to(&self, bytes: u64) {
-        let mut quota = self.quota.lock().expect("tempfile quota lock poisoned");
+        let mut quota = self.quota.lock();
         let Some(reservation) = quota.as_mut() else {
             return;
         };
@@ -507,7 +489,7 @@ impl TempArtifactCleanup {
     /// Keeping even one preload quota unit in a completed cache entry can block the next source,
     /// because a new transfer reserves its full worst-case size before response headers arrive.
     fn complete(&self, bytes: u64) {
-        let mut quota = self.quota.lock().expect("tempfile quota lock poisoned");
+        let mut quota = self.quota.lock();
         let Some(reservation) = quota.take() else {
             return;
         };
@@ -520,11 +502,7 @@ impl Drop for TempArtifactCleanup {
         let Some(path) = self.path.take() else {
             return;
         };
-        let quota = self
-            .quota
-            .get_mut()
-            .expect("tempfile quota lock poisoned")
-            .take();
+        let quota = self.quota.get_mut().take();
         enqueue_temp_cleanup(path, quota);
     }
 }
@@ -692,14 +670,13 @@ impl FileSourceResolver {
             .resources
             .cache
             .lock()
-            .map_err(|_| MusicStreamError::Internal("source cache poisoned".to_owned()))?
             .get(key, self.config.http.max_bytes)
         {
             metrics::counter!("music_stream.source.cache_hit").increment(1);
             return Ok(hit);
         }
         metrics::counter!("music_stream.source.cache_miss").increment(1);
-        let subscription = self.shared_url_subscription(source, gate.is_paused())?;
+        let subscription = self.shared_url_subscription(source, gate.is_paused());
         wait_for_shared_artifact(&subscription, gate, cancellation).await
     }
 
@@ -714,14 +691,13 @@ impl FileSourceResolver {
             .resources
             .cache
             .lock()
-            .map_err(|_| MusicStreamError::Internal("source cache poisoned".to_owned()))?
             .get(key, self.config.http.max_bytes)
         {
             metrics::counter!("music_stream.source.cache_hit").increment(1);
             return Ok(UrlPlaybackSource::Cached(hit));
         }
         metrics::counter!("music_stream.source.cache_miss").increment(1);
-        let subscription = self.shared_url_subscription(source, gate.is_paused())?;
+        let subscription = self.shared_url_subscription(source, gate.is_paused());
         match wait_for_shared_reader(&subscription, &gate, cancellation).await? {
             SharedReaderReady::Cached(artifact) => Ok(UrlPlaybackSource::Cached(artifact)),
             SharedReaderReady::Reader(reader) => {
@@ -735,16 +711,10 @@ impl FileSourceResolver {
         }
     }
 
-    fn shared_url_subscription(
-        &self,
-        source: &TrackSource,
-        paused: bool,
-    ) -> Result<SharedUrlSubscription> {
+    fn shared_url_subscription(&self, source: &TrackSource, paused: bool) -> SharedUrlSubscription {
         let key = download_flight_key(source, &self.config.http);
         let (flight, subscription, created) = {
-            let mut flights = self.resources.downloads.flights.lock().map_err(|_| {
-                MusicStreamError::Internal("source download registry poisoned".to_owned())
-            })?;
+            let mut flights = self.resources.downloads.flights.lock();
             self.resources.downloads.prune_dead_if_due(&mut flights);
             let existing = flights.get(&key).and_then(Weak::upgrade);
             if let Some(flight) = existing
@@ -772,7 +742,7 @@ impl FileSourceResolver {
                 },
             );
         }
-        Ok(subscription)
+        subscription
     }
 }
 
@@ -879,11 +849,7 @@ fn spawn_shared_url_transfer(flight: &Arc<SharedUrlFlight>, spec: SharedUrlTrans
         ),
         terminal,
     );
-    flight
-        .task
-        .lock()
-        .expect("shared URL task lock poisoned")
-        .replace(task);
+    flight.task.lock().replace(task);
 }
 
 fn supervise_shared_url_transfer<F>(
@@ -942,7 +908,6 @@ async fn run_shared_url_transfer(
     if let Some(hit) = resources
         .cache
         .lock()
-        .map_err(|_| MusicStreamError::Internal("source cache poisoned".to_owned()))?
         .get(source.stable_key(), config.max_bytes)
     {
         metrics::counter!("music_stream.source.cache_hit_after_wait").increment(1);
@@ -962,12 +927,7 @@ async fn run_shared_url_transfer(
     )
     .await?;
     metrics::counter!("music_stream.source.http_bytes").increment(artifact.len_bytes);
-    if resources
-        .cache
-        .lock()
-        .map_err(|_| MusicStreamError::Internal("source cache poisoned".to_owned()))?
-        .insert(artifact.clone())
-    {
+    if resources.cache.lock().insert(artifact.clone()) {
         metrics::counter!("music_stream.source.cache_inserted").increment(1);
     }
     Ok(artifact)
@@ -1027,10 +987,7 @@ impl PromotablePreloadPermit {
         tokio::spawn(async move {
             loop {
                 if *priority.borrow_and_update() {
-                    watcher_permit
-                        .lock()
-                        .expect("preload permit lock poisoned")
-                        .take();
+                    watcher_permit.lock().take();
                     return;
                 }
                 tokio::select! {
@@ -1052,7 +1009,6 @@ impl PromotablePreloadPermit {
     fn split(&self, permits: usize) -> Option<OwnedSemaphorePermit> {
         self.permit
             .lock()
-            .expect("preload permit lock poisoned")
             .as_mut()
             .and_then(|permit| permit.split(permits))
     }
@@ -1060,7 +1016,6 @@ impl PromotablePreloadPermit {
     fn num_permits(&self) -> usize {
         self.permit
             .lock()
-            .expect("preload permit lock poisoned")
             .as_ref()
             .map_or(0, OwnedSemaphorePermit::num_permits)
     }
@@ -1069,10 +1024,7 @@ impl PromotablePreloadPermit {
 impl Drop for PromotablePreloadPermit {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        self.permit
-            .lock()
-            .expect("preload permit lock poisoned")
-            .take();
+        self.permit.lock().take();
     }
 }
 
@@ -2132,12 +2084,11 @@ mod tests {
         registry
             .flights
             .lock()
-            .expect("registry")
             .insert("expired".to_owned(), Arc::downgrade(&flight));
         drop(flight);
         registry.prune_counter.store(64, Ordering::Relaxed);
 
-        let mut flights = registry.flights.lock().expect("registry");
+        let mut flights = registry.flights.lock();
         registry.prune_dead_if_due(&mut flights);
         assert!(flights.is_empty());
     }

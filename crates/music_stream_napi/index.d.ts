@@ -29,6 +29,12 @@ export declare class Streamer {
   stopStream(streamId: string): Promise<StreamStatusOutput>
   drainEvents(streamId?: string | undefined | null): Array<StreamEventOutput>
   setEventCallback(callback?: ((arg: StreamEventOutput) => void) | undefined | null): void
+  /**
+   * Registers a coalesced payload-free wakeup callback for consumers that pull batched events
+   * via `drainEvents()`. Unlike `setEventCallback`, this skips converting each event into a
+   * JavaScript object twice and fires at most once per drain cycle.
+   */
+  setEventWakeupCallback(callback?: (() => void) | undefined | null): void
   validateRtpTransportConfig(config: RtpTransportConfigInput): RtpTransportConfigOutput
   validateSourceResolverConfig(config: SourceResolverConfigInput): SourceResolverConfigOutput
   recommendReplayGain(input: ReplayGainInput): ReplayGainRecommendationOutput

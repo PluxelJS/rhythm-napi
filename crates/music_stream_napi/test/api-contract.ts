@@ -4,6 +4,7 @@ import type {
 	StreamEventOutput,
 	StreamStatusBatchItemOutput,
 	StreamStatusOutput,
+	Streamer,
 	TrackSourceInput,
 	TrackSourceOutput,
 } from '..'
@@ -66,4 +67,7 @@ type _SourceRoleContract = Assert<
 >
 type _ErrorCodeContract = Assert<
 	Equal<NonNullable<StreamEventOutput['code']>, NonNullable<StreamStatusBatchItemOutput['code']>>
+>
+type _WakeupCallbackContract = Assert<
+	Equal<Streamer['setEventWakeupCallback'], (callback?: (() => void) | undefined | null) => void>
 >

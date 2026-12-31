@@ -1,16 +1,18 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 
 use napi::bindgen_prelude::Status;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
+use parking_lot::{Mutex, RwLock};
 
 use music_stream::{RtcpNetworkQualityLevel, SourceRole, StreamEvent};
 
 use crate::types::{StreamEventOutput, StreamStatusOutput};
-use crate::{Result, lock_error};
 
 pub(crate) type EventCallback =
     Arc<ThreadsafeFunction<StreamEventOutput, (), StreamEventOutput, Status, false, true, 1024>>;
+
+pub(crate) type EventWakeupCallback = Arc<ThreadsafeFunction<(), (), (), Status, false, true, 64>>;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EventQueue {
@@ -21,6 +23,7 @@ pub(crate) struct EventQueue {
 struct EventQueueState {
     events: VecDeque<QueuedStreamEvent>,
     next_sequence: u64,
+    wakeup_pending: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -33,15 +36,33 @@ impl EventQueue {
     pub(crate) fn publish(
         &self,
         callback: &Arc<RwLock<Option<EventCallback>>>,
+        wakeup_callback: &Arc<RwLock<Option<EventWakeupCallback>>>,
         event: StreamEvent,
     ) {
+        self.publish_with_wakeup(
+            callback,
+            || {
+                wakeup_callback.read().as_ref().is_some_and(|wakeup| {
+                    wakeup.call((), ThreadsafeFunctionCallMode::NonBlocking) == Status::Ok
+                })
+            },
+            event,
+        );
+    }
+
+    fn publish_with_wakeup<F>(
+        &self,
+        callback: &Arc<RwLock<Option<EventCallback>>>,
+        notify_wakeup: F,
+        event: StreamEvent,
+    ) where
+        F: FnOnce() -> bool,
+    {
         // Keep sequence allocation, compensation-queue insertion, and TSFN enqueue in one
         // publication order. Stream runtimes may publish concurrently, so an atomic sequence
         // allocated before taking the queue lock could otherwise let sequence N+1 become visible
         // before sequence N in either delivery path.
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+        let mut state = self.state.lock();
         state.next_sequence = state.next_sequence.saturating_add(1);
         let queued = QueuedStreamEvent {
             sequence: state.next_sequence,
@@ -74,31 +95,57 @@ impl EventQueue {
         }
         state.events.push_back(queued.clone());
 
-        if let Ok(callback) = callback.read()
-            && let Some(callback) = callback.as_ref()
-        {
+        if let Some(callback) = callback.read().as_ref() {
             let _ = callback.call(
                 event_output(queued),
                 ThreadsafeFunctionCallMode::NonBlocking,
             );
         }
+
+        if !state.wakeup_pending && notify_wakeup() {
+            state.wakeup_pending = true;
+        }
     }
 
-    pub(crate) fn drain(&self, stream_id: Option<&str>) -> Result<Vec<QueuedStreamEvent>> {
-        let mut state = self.state.lock().map_err(lock_error)?;
+    pub(crate) fn notify_pending_wakeup(
+        &self,
+        wakeup_callback: &Arc<RwLock<Option<EventWakeupCallback>>>,
+    ) {
+        self.notify_pending_wakeup_with(|| {
+            wakeup_callback.read().as_ref().is_some_and(|wakeup| {
+                wakeup.call((), ThreadsafeFunctionCallMode::NonBlocking) == Status::Ok
+            })
+        });
+    }
+
+    fn notify_pending_wakeup_with<F>(&self, notify_wakeup: F)
+    where
+        F: FnOnce() -> bool,
+    {
+        let mut state = self.state.lock();
+        state.wakeup_pending = false;
+        if !state.events.is_empty() && notify_wakeup() {
+            state.wakeup_pending = true;
+        }
+    }
+
+    pub(crate) fn drain(&self, stream_id: Option<&str>) -> Vec<QueuedStreamEvent> {
+        let mut state = self.state.lock();
+        state.wakeup_pending = false;
         let Some(stream_id) = stream_id else {
-            return Ok(std::mem::take(&mut state.events).into());
+            return std::mem::take(&mut state.events).into();
         };
         let (drained, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut state.events)
             .into_iter()
             .partition(|queued| belongs_to(&queued.event, stream_id));
         state.events = kept;
-        Ok(drained.into())
+        drained.into()
     }
 
-    pub(crate) fn clear(&self) -> Result<()> {
-        self.state.lock().map_err(lock_error)?.events.clear();
-        Ok(())
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.lock();
+        state.events.clear();
+        state.wakeup_pending = false;
     }
 }
 
@@ -274,6 +321,8 @@ fn empty() -> StreamEventOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -283,17 +332,20 @@ mod tests {
 
         let queue = EventQueue::default();
         let callback = Arc::new(RwLock::new(None));
+        let wakeup_callback = Arc::new(RwLock::new(None));
         let start = Arc::new(std::sync::Barrier::new(PUBLISHERS));
         let mut publishers = Vec::new();
         for publisher in 0..PUBLISHERS {
             let queue = queue.clone();
             let callback = Arc::clone(&callback);
+            let wakeup_callback = Arc::clone(&wakeup_callback);
             let start = Arc::clone(&start);
             publishers.push(std::thread::spawn(move || {
                 start.wait();
                 for event in 0..EVENTS_PER_PUBLISHER {
                     queue.publish(
                         &callback,
+                        &wakeup_callback,
                         StreamEvent::StreamStarted {
                             stream_id: format!("stream-{publisher}-{event}"),
                         },
@@ -305,7 +357,7 @@ mod tests {
             publisher.join().expect("event publisher");
         }
 
-        let drained = queue.drain(None).expect("drain events");
+        let drained = queue.drain(None);
         assert_eq!(drained.len(), PUBLISHERS * EVENTS_PER_PUBLISHER);
         assert!(
             drained
@@ -313,5 +365,87 @@ mod tests {
                 .enumerate()
                 .all(|(index, event)| event.sequence == index as u64 + 1)
         );
+    }
+
+    #[test]
+    fn wakeup_callback_coalesces_until_drained_or_rearmed() {
+        let queue = EventQueue::default();
+        let callback = Arc::new(RwLock::new(None));
+        let wakeups = AtomicUsize::new(0);
+
+        for index in 0..3 {
+            queue.publish_with_wakeup(
+                &callback,
+                || {
+                    wakeups.fetch_add(1, Ordering::Relaxed);
+                    true
+                },
+                StreamEvent::StreamStarted {
+                    stream_id: format!("stream-{index}"),
+                },
+            );
+        }
+        assert_eq!(wakeups.load(Ordering::Relaxed), 1);
+
+        // Re-registering while events are already queued wakes once immediately.
+        queue.notify_pending_wakeup_with(|| {
+            wakeups.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(wakeups.load(Ordering::Relaxed), 2);
+
+        // Draining clears pending state so subsequent events trigger a new wakeup.
+        assert_eq!(queue.drain(None).len(), 3);
+        queue.notify_pending_wakeup_with(|| {
+            wakeups.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(wakeups.load(Ordering::Relaxed), 2);
+
+        // A failed wakeup attempt does not suppress the next retry.
+        queue.publish_with_wakeup(
+            &callback,
+            || {
+                wakeups.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            StreamEvent::NextNeeded {
+                stream_id: "stream-a".to_owned(),
+            },
+        );
+        queue.publish_with_wakeup(
+            &callback,
+            || {
+                wakeups.fetch_add(1, Ordering::Relaxed);
+                true
+            },
+            StreamEvent::NextNeeded {
+                stream_id: "stream-b".to_owned(),
+            },
+        );
+        queue.publish_with_wakeup(
+            &callback,
+            || {
+                wakeups.fetch_add(1, Ordering::Relaxed);
+                true
+            },
+            StreamEvent::NextNeeded {
+                stream_id: "stream-c".to_owned(),
+            },
+        );
+        assert_eq!(wakeups.load(Ordering::Relaxed), 4);
+
+        queue.clear();
+        queue.publish_with_wakeup(
+            &callback,
+            || {
+                wakeups.fetch_add(1, Ordering::Relaxed);
+                true
+            },
+            StreamEvent::StreamStopped {
+                stream_id: "stream-a".to_owned(),
+            },
+        );
+        assert_eq!(wakeups.load(Ordering::Relaxed), 5);
     }
 }

@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -10,6 +11,13 @@ use crate::audio::frame::OpusFrame;
 use crate::error::{MusicStreamError, Result};
 
 const BLOCKING_CANCELLATION_FALLBACK: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub(super) enum TrySendFrameError {
+    Full(OpusFrame),
+    Closed,
+    FrameExceedsCapacity,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct QueueSnapshot {
@@ -58,7 +66,7 @@ impl OpusQueueDepth {
     }
 
     pub(super) fn wake_blocking_sender(&self) {
-        let _state = self.inner.state.lock().expect("Opus queue lock poisoned");
+        let _state = self.inner.state.lock();
         self.inner.space_available.notify_all();
     }
 }
@@ -100,6 +108,37 @@ impl OpusQueueSender {
         }
     }
 
+    pub(super) fn try_send(
+        &self,
+        frame: OpusFrame,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<(), TrySendFrameError> {
+        if frame.duration_ms > self.inner.capacity_ms {
+            return Err(TrySendFrameError::FrameExceedsCapacity);
+        }
+
+        let mut state = self.inner.state.lock();
+        if !state.receiver_alive || cancellation.is_cancelled() {
+            return Err(TrySendFrameError::Closed);
+        }
+        if state
+            .buffered_ms
+            .saturating_add(frame.duration_ms)
+            .gt(&self.inner.capacity_ms)
+        {
+            return Err(TrySendFrameError::Full(frame));
+        }
+
+        let duration_ms = frame.duration_ms;
+        state.frames.push_back(frame);
+        state.buffered_ms = state.buffered_ms.saturating_add(duration_ms);
+        self.inner
+            .buffered_ms
+            .store(state.buffered_ms, Ordering::Relaxed);
+        self.publish(&state);
+        Ok(())
+    }
+
     pub(super) fn send_blocking(
         &self,
         frame: OpusFrame,
@@ -111,7 +150,7 @@ impl OpusQueueSender {
             ));
         }
 
-        let mut state = self.inner.state.lock().expect("Opus queue lock poisoned");
+        let mut state = self.inner.state.lock();
         while state
             .buffered_ms
             .saturating_add(frame.duration_ms)
@@ -122,12 +161,9 @@ impl OpusQueueSender {
                     "Opus receiver was replaced or stopped".to_owned(),
                 ));
             }
-            let (next, _) = self
-                .inner
+            self.inner
                 .space_available
-                .wait_timeout(state, BLOCKING_CANCELLATION_FALLBACK)
-                .expect("Opus queue lock poisoned");
-            state = next;
+                .wait_for(&mut state, BLOCKING_CANCELLATION_FALLBACK);
         }
         if !state.receiver_alive || cancellation.is_cancelled() {
             return Err(MusicStreamError::StreamClosed(
@@ -155,7 +191,7 @@ impl OpusQueueSender {
 
 impl Clone for OpusQueueSender {
     fn clone(&self) -> Self {
-        let mut state = self.inner.state.lock().expect("Opus queue lock poisoned");
+        let mut state = self.inner.state.lock();
         state.sender_handles = state.sender_handles.saturating_add(1);
         Self {
             inner: Arc::clone(&self.inner),
@@ -165,7 +201,7 @@ impl Clone for OpusQueueSender {
 
 impl Drop for OpusQueueSender {
     fn drop(&mut self) {
-        let mut state = self.inner.state.lock().expect("Opus queue lock poisoned");
+        let mut state = self.inner.state.lock();
         state.sender_handles = state.sender_handles.saturating_sub(1);
         if state.sender_handles == 0 {
             state.sender_alive = false;
@@ -192,7 +228,7 @@ impl OpusQueueReceiver {
     }
 
     pub(super) fn try_recv(&self) -> Option<OpusFrame> {
-        let mut state = self.inner.state.lock().expect("Opus queue lock poisoned");
+        let mut state = self.inner.state.lock();
         let frame = state.frames.pop_front()?;
         state.buffered_ms = state.buffered_ms.saturating_sub(frame.duration_ms);
         self.inner
@@ -210,11 +246,11 @@ impl OpusQueueReceiver {
     /// available. The sender must never discard the sole playable frame while
     /// a producer is temporarily starved.
     pub(super) fn try_drop_oldest_if_followed(&self) -> Option<OpusFrame> {
-        let mut state = self.inner.state.lock().expect("Opus queue lock poisoned");
+        let mut state = self.inner.state.lock();
         if state.frames.len() < 2 {
             return None;
         }
-        let frame = state.frames.pop_front().expect("queue length was checked");
+        let frame = state.frames.pop_front()?;
         state.buffered_ms = state.buffered_ms.saturating_sub(frame.duration_ms);
         self.inner
             .buffered_ms
@@ -234,7 +270,7 @@ impl OpusQueueReceiver {
 
 impl Drop for OpusQueueReceiver {
     fn drop(&mut self) {
-        let mut state = self.inner.state.lock().expect("Opus queue lock poisoned");
+        let mut state = self.inner.state.lock();
         state.receiver_alive = false;
         state.frames.clear();
         state.buffered_ms = 0;
@@ -308,6 +344,41 @@ mod tests {
         drop(sender);
         receiver.changed().await;
         assert!(receiver.is_drained());
+    }
+
+    #[test]
+    fn try_send_reports_full_closed_and_oversized_without_blocking() {
+        let (sender, receiver) = bounded(40);
+        let cancellation = CancellationToken::new();
+
+        assert!(matches!(
+            sender.try_send(frame(60), &cancellation),
+            Err(TrySendFrameError::FrameExceedsCapacity)
+        ));
+        assert!(sender.try_send(frame(20), &cancellation).is_ok());
+        assert!(sender.try_send(frame(20), &cancellation).is_ok());
+        assert_eq!(receiver.buffered_ms(), 40);
+
+        match sender.try_send(frame(20), &cancellation) {
+            Err(TrySendFrameError::Full(returned)) => assert_eq!(returned.duration_ms, 20),
+            other => panic!("expected Full(frame), got {other:?}"),
+        }
+
+        assert!(receiver.try_recv().is_some());
+        assert!(sender.try_send(frame(20), &cancellation).is_ok());
+
+        cancellation.cancel();
+        assert!(matches!(
+            sender.try_send(frame(20), &cancellation),
+            Err(TrySendFrameError::Closed)
+        ));
+
+        let active = CancellationToken::new();
+        drop(receiver);
+        assert!(matches!(
+            sender.try_send(frame(20), &active),
+            Err(TrySendFrameError::Closed)
+        ));
     }
 
     #[tokio::test]

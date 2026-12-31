@@ -12,7 +12,7 @@ npm 主包是 `@rhythm-app/streamer`。原生库由 napi-rs 拆分为四个可�
 
 Node、pnpm 和 npm 的版本由 `mise.toml` 统一管理。根包通过 `vp pm publish` 发布；
 `napi pre-publish` 为平台包调用 npm，因此 npm 也必须保留受控版本。CI 用 `MISE_ARCH`
-和独立 `MISE_DATA_DIR` 安装对应架构的工具，并分别验证 Node 24 与最低支持的 Node 20。
+和独立 `MISE_DATA_DIR` 安装对应架构的工具，并分别验证 Node 26 与最低支持的 Node 20。
 
 ## 你需要配置什么
 

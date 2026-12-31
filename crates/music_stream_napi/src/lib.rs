@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
 
 use lru::LruCache;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use parking_lot::RwLock;
 
 mod convert;
 mod events;
@@ -15,7 +16,7 @@ use convert::{
     apply_opus_bitrate_limit, attempt_start_timeout_from_input, replay_gain_from_input,
     runtime_resource_limits_from_input, source_config_from_input,
 };
-use events::{EventCallback, EventQueue, event_output};
+use events::{EventCallback, EventQueue, EventWakeupCallback, event_output};
 use types::*;
 
 use music_stream::{
@@ -42,6 +43,7 @@ pub struct Streamer {
     resources: Arc<RuntimeResources>,
     events: EventQueue,
     event_callback: Arc<RwLock<Option<EventCallback>>>,
+    event_wakeup_callback: Arc<RwLock<Option<EventWakeupCallback>>>,
 }
 
 #[napi]
@@ -60,6 +62,7 @@ impl Streamer {
             resources: Arc::new(resources),
             events: EventQueue::default(),
             event_callback: Arc::new(RwLock::new(None)),
+            event_wakeup_callback: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -369,7 +372,7 @@ impl Streamer {
         }
         Ok(self
             .events
-            .drain(stream_id.as_deref())?
+            .drain(stream_id.as_deref())
             .into_iter()
             .map(event_output)
             .collect())
@@ -392,7 +395,30 @@ impl Streamer {
             })
             .transpose()
             .map_err(napi_internal_error)?;
-        *self.event_callback.write().map_err(lock_error)? = callback;
+        *self.event_callback.write() = callback;
+        Ok(())
+    }
+
+    /// Registers a coalesced payload-free wakeup callback for consumers that pull batched events
+    /// via `drainEvents()`. Unlike `setEventCallback`, this skips converting each event into a
+    /// JavaScript object twice and fires at most once per drain cycle.
+    #[napi]
+    pub fn set_event_wakeup_callback(&self, callback: Option<Function<'_, (), ()>>) -> Result<()> {
+        let callback = callback
+            .map(|callback| {
+                callback
+                    .build_threadsafe_function::<()>()
+                    .callee_handled::<false>()
+                    .weak::<true>()
+                    .max_queue_size::<64>()
+                    .build()
+                    .map(Arc::new)
+            })
+            .transpose()
+            .map_err(napi_internal_error)?;
+        *self.event_wakeup_callback.write() = callback;
+        self.events
+            .notify_pending_wakeup(&self.event_wakeup_callback);
         Ok(())
     }
 
@@ -455,8 +481,9 @@ impl Streamer {
             }
         }
         self.inactive.write().await.clear();
-        *self.event_callback.write().map_err(lock_error)? = None;
-        self.events.clear()?;
+        *self.event_callback.write() = None;
+        *self.event_wakeup_callback.write() = None;
+        self.events.clear();
         let stale_cache = self.resources.take_source_cache().map_err(to_napi_error)?;
         tokio::task::spawn_blocking(move || drop(stale_cache))
             .await
@@ -513,8 +540,11 @@ impl Streamer {
 
         let events = self.events.clone();
         let callback = Arc::clone(&self.event_callback);
+        let wakeup_callback = Arc::clone(&self.event_wakeup_callback);
         config.resources = Arc::clone(&self.resources);
-        config.on_event = Some(Arc::new(move |event| events.publish(&callback, event)));
+        config.on_event = Some(Arc::new(move |event| {
+            events.publish(&callback, &wakeup_callback, event)
+        }));
         let runtime =
             match StreamRuntime::start(stream_id.clone(), current, config, volume, gain).await {
                 Ok(runtime) => runtime,
@@ -649,12 +679,6 @@ fn uv_hrtime() -> u64 {
     }
     // SAFETY: Node links libuv and `uv_hrtime` has no arguments or preconditions.
     unsafe { libuv_hrtime() }
-}
-
-fn lock_error<T>(_: std::sync::PoisonError<T>) -> Error {
-    to_napi_error(MusicStreamError::Internal(
-        "streamer lock poisoned".to_owned(),
-    ))
 }
 
 fn napi_internal_error(error: napi::Error) -> Error {

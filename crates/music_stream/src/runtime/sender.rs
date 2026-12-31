@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
+use parking_lot::Mutex;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -45,9 +46,7 @@ impl Drop for SenderTask {
     fn drop(&mut self) {
         self.shutdown.cancel();
         self.worker_abort.abort();
-        if let Ok(slot) = self.supervisor.get_mut()
-            && let Some(supervisor) = slot.take()
-        {
+        if let Some(supervisor) = self.supervisor.get_mut().take() {
             supervisor.abort();
         }
     }
@@ -155,12 +154,7 @@ impl SenderHandle {
         let command_result = self
             .request(|reply| SenderCommand::Shutdown { reply })
             .await;
-        let task = self
-            .task
-            .supervisor
-            .lock()
-            .map_err(|_| MusicStreamError::Internal("sender task lock poisoned".to_owned()))?
-            .take();
+        let task = self.task.supervisor.lock().take();
         let task_result = match task {
             Some(mut supervisor) => {
                 match tokio::time::timeout(SENDER_STOP_TIMEOUT, &mut supervisor).await {

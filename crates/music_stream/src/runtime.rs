@@ -376,7 +376,7 @@ impl RuntimeResources {
             performance,
             blocking_producers: Arc::new(Semaphore::new(limits.max_blocking_producers)),
             blocking_preloads: Arc::new(Semaphore::new(limits.max_blocking_preloads)),
-            source_cache: Arc::new(std::sync::Mutex::new(SourceArtifactCache::new(
+            source_cache: Arc::new(parking_lot::Mutex::new(SourceArtifactCache::new(
                 limits.max_tempfile_bytes / 2,
             ))),
             source_downloads: Arc::new(SourceDownloadRegistry::default()),
@@ -390,11 +390,7 @@ impl RuntimeResources {
     }
 
     pub fn take_source_cache(&self) -> Result<SourceArtifactCache> {
-        Ok(self
-            .source_cache
-            .lock()
-            .map_err(|_| MusicStreamError::Internal("source cache poisoned".to_owned()))?
-            .take())
+        Ok(self.source_cache.lock().take())
     }
 
     pub async fn flush_source_cleanup(&self) -> Result<()> {
@@ -402,13 +398,10 @@ impl RuntimeResources {
     }
 
     pub fn snapshot(&self) -> Result<RuntimeResourceSnapshot> {
-        let (artifact_cache_entries, artifact_cache_retained_quota_bytes) = self
-            .source_cache
-            .lock()
-            .map_err(|_| MusicStreamError::Internal("source cache poisoned".to_owned()))?
-            .diagnostics();
+        let (artifact_cache_entries, artifact_cache_retained_quota_bytes) =
+            self.source_cache.lock().diagnostics();
         let (download_registry_entries, live_download_flights) =
-            self.source_downloads.diagnostics()?;
+            self.source_downloads.diagnostics();
         let (cpu_active, cpu_current_waiters, cpu_next_waiters) = self.cpu_scheduler.diagnostics();
         Ok(RuntimeResourceSnapshot {
             streams_available: self.streams.available_permits(),
@@ -601,7 +594,7 @@ struct StreamRuntimeInner {
     next: Mutex<Option<ProducerHandle>>,
     config: StreamRuntimeConfig,
     worker_events: mpsc::Sender<WorkerEvent>,
-    startup_deadlines: std::sync::Mutex<HashMap<StartupDeadlineKey, tokio::task::AbortHandle>>,
+    startup_deadlines: parking_lot::Mutex<HashMap<StartupDeadlineKey, tokio::task::AbortHandle>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -613,10 +606,8 @@ struct StartupDeadlineKey {
 
 impl Drop for StreamRuntimeInner {
     fn drop(&mut self) {
-        if let Ok(deadlines) = self.startup_deadlines.get_mut() {
-            for (_, task) in deadlines.drain() {
-                task.abort();
-            }
+        for (_, task) in self.startup_deadlines.get_mut().drain() {
+            task.abort();
         }
     }
 }
@@ -753,7 +744,7 @@ impl StreamRuntime {
             next: Mutex::new(None),
             config,
             worker_events: worker_tx,
-            startup_deadlines: std::sync::Mutex::new(HashMap::new()),
+            startup_deadlines: parking_lot::Mutex::new(HashMap::new()),
         });
         spawn_worker_event_loop(Arc::downgrade(&inner), worker_rx);
         let runtime = Self { inner };
@@ -1131,10 +1122,7 @@ impl StreamRuntimeInner {
                 })
                 .await;
         });
-        let mut deadlines = self
-            .startup_deadlines
-            .lock()
-            .expect("startup deadline registry poisoned");
+        let mut deadlines = self.startup_deadlines.lock();
         if let Some(old) = deadlines.insert(key, task.abort_handle()) {
             old.abort();
         }
@@ -1155,14 +1143,11 @@ impl StreamRuntimeInner {
                 generation,
                 watchdog_epoch,
             } => {
-                self.startup_deadlines
-                    .lock()
-                    .expect("startup deadline registry poisoned")
-                    .remove(&StartupDeadlineKey {
-                        source_role: *source_role,
-                        generation: *generation,
-                        watchdog_epoch: *watchdog_epoch,
-                    });
+                self.startup_deadlines.lock().remove(&StartupDeadlineKey {
+                    source_role: *source_role,
+                    generation: *generation,
+                    watchdog_epoch: *watchdog_epoch,
+                });
             }
             WorkerEvent::CurrentSourceClassified { .. }
             | WorkerEvent::CurrentNetworkQualityChanged { .. }
@@ -1171,24 +1156,18 @@ impl StreamRuntimeInner {
     }
 
     fn cancel_startup_deadlines(&self, source_role: SourceRole, generation: Option<u64>) {
-        self.startup_deadlines
-            .lock()
-            .expect("startup deadline registry poisoned")
-            .retain(|key, task| {
-                let remove = key.source_role == source_role
-                    && generation.is_none_or(|generation| key.generation == generation);
-                if remove {
-                    task.abort();
-                }
-                !remove
-            });
+        self.startup_deadlines.lock().retain(|key, task| {
+            let remove = key.source_role == source_role
+                && generation.is_none_or(|generation| key.generation == generation);
+            if remove {
+                task.abort();
+            }
+            !remove
+        });
     }
 
     fn cancel_all_startup_deadlines(&self) {
-        let mut deadlines = self
-            .startup_deadlines
-            .lock()
-            .expect("startup deadline registry poisoned");
+        let mut deadlines = self.startup_deadlines.lock();
         for (_, task) in deadlines.drain() {
             task.abort();
         }

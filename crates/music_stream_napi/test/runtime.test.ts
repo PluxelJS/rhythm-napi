@@ -855,3 +855,101 @@ test('concurrent starts reserve ids independently and reject duplicate races', a
 		await fs.promises.rm(directory, { recursive: true, force: true })
 	}
 })
+
+test('setEventWakeupCallback coalesces payload-free wakeups and re-arms after drainEvents', async () => {
+	const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'music-wakeup-'))
+	const audioPath = path.join(directory, 'audio.wav')
+	await fs.promises.writeFile(audioPath, makeSineWave(1))
+	const socket = await createBoundUdpSocket()
+	const streamer = new Streamer()
+	const streamId = `wakeup-${Date.now()}`
+	const ssrc = 0x778899aa
+
+	let wakeupCount = 0
+	let wakeupArgCounts: number[] = []
+	let resolveNextWakeup: (() => void) | undefined
+	const waitForWakeup = () =>
+		new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error('timed out waiting for wakeup')), 2_000)
+			resolveNextWakeup = () => {
+				clearTimeout(timer)
+				resolveNextWakeup = undefined
+				resolve()
+			}
+		})
+
+	const onWakeup = (...args: unknown[]) => {
+		wakeupCount += 1
+		wakeupArgCounts.push(args.length)
+		resolveNextWakeup?.()
+	}
+
+	try {
+		streamer.setEventWakeupCallback(onWakeup as () => void)
+		const firstWakeup = waitForWakeup()
+		await streamer.startStream({
+			streamId,
+			current: {
+				id: 'wakeup-track',
+				attemptId: 'attempt-wakeup',
+				kind: 'file',
+				path: audioPath,
+				seekable: true,
+			},
+			transport: rtpTransport(socket, ssrc),
+		})
+		await streamer.pauseStream(streamId)
+		await firstWakeup
+		// Give any burst events a turn to prove wakeup stays coalesced until drainEvents().
+		await delay(40)
+		expect(wakeupCount).toBe(1)
+		expect(wakeupArgCounts).toEqual([0])
+
+		const firstBatch = streamer.drainEvents()
+		expect(firstBatch.length).toBeGreaterThanOrEqual(1)
+		const latestBeforeDrain = firstBatch[firstBatch.length - 1]
+		expect(latestBeforeDrain.type).toBe('stateChanged')
+		expect(latestBeforeDrain.status?.playState).toBe('paused')
+		expect(latestBeforeDrain.sequence).toBeGreaterThanOrEqual(2)
+
+		// Draining re-arms the wakeup callback for subsequent lifecycle events.
+		const secondWakeup = waitForWakeup()
+		await streamer.stopStream(streamId)
+		await secondWakeup
+		await delay(40)
+		expect(wakeupCount).toBe(2)
+
+		const secondBatch = streamer.drainEvents()
+		expect(secondBatch.some((event) => event.type === 'streamStopped')).toBe(true)
+		expect(secondBatch[0].sequence).toBeGreaterThan(latestBeforeDrain.sequence)
+
+		// Clearing the wakeup callback suppresses further notifications while keeping drainEvents().
+		streamer.setEventWakeupCallback(null)
+		const secondId = `${streamId}-second`
+		await streamer.startStream({
+			streamId: secondId,
+			current: {
+				id: 'wakeup-track-2',
+				attemptId: 'attempt-wakeup-2',
+				kind: 'file',
+				path: audioPath,
+				seekable: true,
+			},
+			transport: rtpTransport(socket, ssrc + 1),
+		})
+		await streamer.stopStream(secondId)
+		await delay(40)
+		expect(wakeupCount).toBe(2)
+
+		// Registering a wakeup callback while events are already buffered triggers once immediately.
+		const bufferedWakeup = waitForWakeup()
+		streamer.setEventWakeupCallback(onWakeup as () => void)
+		await bufferedWakeup
+		expect(wakeupCount).toBe(3)
+		expect(streamer.drainEvents(secondId).length).toBeGreaterThan(0)
+	} finally {
+		await streamer.shutdown()
+		await closeSocket(socket)
+		await fs.promises.rm(directory, { recursive: true, force: true })
+	}
+})

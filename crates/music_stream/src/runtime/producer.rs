@@ -1,14 +1,17 @@
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::opus_queue::{self, OpusQueueDepth, OpusQueueReceiver, OpusQueueSender};
+use super::opus_queue::{
+    self, OpusQueueDepth, OpusQueueReceiver, OpusQueueSender, TrySendFrameError,
+};
 use super::{CHANNELS, FRAME_SAMPLES, RuntimePerformanceCounters, SAMPLE_RATE};
 use crate::audio::AudioFormat;
 use crate::audio::decode::{DecoderBackend, SymphoniaFileDecoder, SymphoniaStreamDecoder};
@@ -30,7 +33,7 @@ const BLOCKING_CANCELLATION_FALLBACK: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub(super) struct CpuScheduler {
-    state: std::sync::Mutex<CpuSchedulerState>,
+    state: Mutex<CpuSchedulerState>,
     maximum: usize,
     performance: Arc<RuntimePerformanceCounters>,
 }
@@ -74,7 +77,7 @@ impl CpuScheduler {
         performance: Arc<RuntimePerformanceCounters>,
     ) -> Self {
         Self {
-            state: std::sync::Mutex::new(CpuSchedulerState::default()),
+            state: Mutex::new(CpuSchedulerState::default()),
             maximum: maximum.max(1),
             performance,
         }
@@ -97,7 +100,7 @@ impl CpuScheduler {
     }
 
     fn wake_waiter(&self, waiter: &Arc<CpuWaiter>) {
-        let _state = self.state.lock().expect("CPU scheduler lock poisoned");
+        let _state = self.state.lock();
         waiter.changed.notify_one();
     }
 
@@ -117,7 +120,7 @@ impl CpuScheduler {
         cancellation: &CancellationToken,
         waiter: &Arc<CpuWaiter>,
     ) -> Option<CpuPermit> {
-        let mut state = self.state.lock().expect("CPU scheduler lock poisoned");
+        let mut state = self.state.lock();
         let current = matches!(role, ProducerRole::Current);
         let started = std::time::Instant::now();
         if cancellation.is_cancelled() {
@@ -201,16 +204,14 @@ impl CpuScheduler {
                 // of waiting for the cancellation poll timeout or another permit release.
                 self.notify_eligible_waiter(&state);
             }
-            let (next, _) = waiter
+            let _ = waiter
                 .changed
-                .wait_timeout(state, BLOCKING_CANCELLATION_FALLBACK)
-                .expect("CPU scheduler lock poisoned");
-            state = next;
+                .wait_for(&mut state, BLOCKING_CANCELLATION_FALLBACK);
         }
     }
 
     pub(super) fn diagnostics(&self) -> (usize, usize, usize) {
-        let state = self.state.lock().expect("CPU scheduler lock poisoned");
+        let state = self.state.lock();
         (
             state.active,
             state.current_waiters.len(),
@@ -265,8 +266,8 @@ struct CpuLease {
     scheduler: Arc<CpuScheduler>,
     waiter: Arc<CpuWaiter>,
     cancellation_watcher: JoinHandle<()>,
-    permit: std::sync::Mutex<Option<CpuPermit>>,
-    source_wait_started: std::sync::Mutex<Option<std::time::Instant>>,
+    permit: Mutex<Option<CpuPermit>>,
+    source_wait_started: Mutex<Option<std::time::Instant>>,
 }
 
 impl CpuLease {
@@ -295,13 +296,13 @@ impl CpuLease {
             scheduler,
             waiter,
             cancellation_watcher,
-            permit: std::sync::Mutex::new(None),
-            source_wait_started: std::sync::Mutex::new(None),
+            permit: Mutex::new(None),
+            source_wait_started: Mutex::new(None),
         }
     }
 
     fn acquire(&self) -> bool {
-        let mut permit = self.permit.lock().expect("CPU lease lock poisoned");
+        let mut permit = self.permit.lock();
         if permit.is_some() {
             return true;
         }
@@ -317,7 +318,7 @@ impl CpuLease {
     }
 
     fn release(&self) {
-        self.permit.lock().expect("CPU lease lock poisoned").take();
+        self.permit.lock().take();
     }
 }
 
@@ -332,17 +333,11 @@ impl BlockingReadObserver for CpuLease {
         self.release();
         self.source_wait_started
             .lock()
-            .expect("source wait lock poisoned")
             .replace(std::time::Instant::now());
     }
 
     fn after_wait(&self) {
-        if let Some(started) = self
-            .source_wait_started
-            .lock()
-            .expect("source wait lock poisoned")
-            .take()
-        {
+        if let Some(started) = self.source_wait_started.lock().take() {
             let elapsed = started.elapsed();
             self.scheduler.performance.record_source_wait(elapsed);
             metrics::histogram!(
@@ -370,11 +365,7 @@ impl Drop for CpuPermit {
             "role" => if self.current { "current" } else { "next" }
         )
         .record(elapsed.as_micros() as f64);
-        let mut state = self
-            .scheduler
-            .state
-            .lock()
-            .expect("CPU scheduler lock poisoned");
+        let mut state = self.scheduler.state.lock();
         state.active = state.active.saturating_sub(1);
         self.scheduler.notify_eligible_waiter(&state);
     }
@@ -467,10 +458,7 @@ impl MediaControl {
         if self.current_role.load(Ordering::Acquire) {
             return;
         }
-        let mut admission = self
-            .preload_admission
-            .lock()
-            .expect("preload admission lock poisoned");
+        let mut admission = self.preload_admission.lock();
         if self.current_role.load(Ordering::Acquire) {
             return;
         }
@@ -482,16 +470,8 @@ impl MediaControl {
             return;
         }
         self.current_role_changed.send_replace(true);
-        self.preload_admission
-            .lock()
-            .expect("preload admission lock poisoned")
-            .take();
-        if let Some(shared) = self
-            .shared_url
-            .lock()
-            .expect("shared URL control lock poisoned")
-            .as_ref()
-        {
+        self.preload_admission.lock().take();
+        if let Some(shared) = self.shared_url.lock().as_ref() {
             shared.promote_to_current();
         }
         self.promotion_gate.resume();
@@ -516,17 +496,11 @@ impl MediaControl {
         } else {
             control.resume();
         }
-        self.shared_url
-            .lock()
-            .expect("shared URL control lock poisoned")
-            .replace(control);
+        self.shared_url.lock().replace(control);
     }
 
     fn detach_shared_url(&self) {
-        self.shared_url
-            .lock()
-            .expect("shared URL control lock poisoned")
-            .take();
+        self.shared_url.lock().take();
     }
 }
 
@@ -557,26 +531,14 @@ impl ProducerHandle {
 
     pub(super) fn pause(&self) {
         self.control.gate.pause();
-        if let Some(shared) = self
-            .control
-            .shared_url
-            .lock()
-            .expect("shared URL control lock poisoned")
-            .as_ref()
-        {
+        if let Some(shared) = self.control.shared_url.lock().as_ref() {
             shared.pause();
         }
     }
 
     pub(super) fn resume(&self) {
         self.control.gate.resume();
-        if let Some(shared) = self
-            .control
-            .shared_url
-            .lock()
-            .expect("shared URL control lock poisoned")
-            .as_ref()
-        {
+        if let Some(shared) = self.control.shared_url.lock().as_ref() {
             shared.resume();
         }
     }
@@ -1275,24 +1237,47 @@ where
         let turn_started = std::time::Instant::now();
         let report = match pipeline.process_turn(|frame| {
             let duration_ms = frame.duration_ms;
-            // A full playout queue is I/O backpressure, not CPU work. Release the scarce CPU
-            // slot before waiting so paced current streams cannot starve other decoders.
-            lease.release();
-            if !job.control.gate.wait_blocking(&job.cancellation) {
-                return Err(MusicStreamError::StreamClosed(
-                    "producer cancelled while paused".to_owned(),
-                ));
+            let frame_to_block = if job.control.gate.is_paused() {
+                Some(frame)
+            } else {
+                match job.output.try_send(frame, &job.cancellation) {
+                    Ok(()) => None,
+                    Err(TrySendFrameError::Full(frame)) => Some(frame),
+                    Err(TrySendFrameError::Closed) => {
+                        return Err(MusicStreamError::StreamClosed(
+                            "Opus receiver was replaced or stopped".to_owned(),
+                        ));
+                    }
+                    Err(TrySendFrameError::FrameExceedsCapacity) => {
+                        return Err(MusicStreamError::InvalidConfig(
+                            "Opus frame duration exceeds the encoded queue capacity".to_owned(),
+                        ));
+                    }
+                }
+            };
+            let mut has_lease = true;
+            if let Some(frame) = frame_to_block {
+                // Pause or a full playout queue is I/O backpressure, not CPU work. Release the
+                // scarce CPU slot only when actually waiting so steady-state turns avoid
+                // releasing and reacquiring the scheduler on every 20 ms frame.
+                lease.release();
+                has_lease = false;
+                if !job.control.gate.wait_blocking(&job.cancellation) {
+                    return Err(MusicStreamError::StreamClosed(
+                        "producer cancelled while paused".to_owned(),
+                    ));
+                }
+                let output_started = std::time::Instant::now();
+                let output_result = job.output.send_blocking(frame, &job.cancellation);
+                let output_elapsed = output_started.elapsed();
+                job.performance.record_output_wait(output_elapsed);
+                metrics::histogram!(
+                    "music_stream.runtime.output_wait_us",
+                    "role" => role_name(job.control.role())
+                )
+                .record(output_elapsed.as_micros() as f64);
+                output_result?;
             }
-            let output_started = std::time::Instant::now();
-            let output_result = job.output.send_blocking(frame, &job.cancellation);
-            let output_elapsed = output_started.elapsed();
-            job.performance.record_output_wait(output_elapsed);
-            metrics::histogram!(
-                "music_stream.runtime.output_wait_us",
-                "role" => role_name(job.control.role())
-            )
-            .record(output_elapsed.as_micros() as f64);
-            output_result?;
             if !first_opus_recorded {
                 metrics::histogram!(
                     "music_stream.runtime.activation_to_first_opus_us",
@@ -1301,11 +1286,6 @@ where
                 )
                 .record(job.activation_started.elapsed().as_micros() as f64);
                 first_opus_recorded = true;
-            }
-            if !lease.acquire() {
-                return Err(MusicStreamError::StreamClosed(
-                    "producer cancelled while waiting for CPU".to_owned(),
-                ));
             }
             produced_ms = produced_ms.saturating_add(duration_ms);
             metrics::counter!(
@@ -1318,7 +1298,10 @@ where
                     .next_prime_ms
                     .is_some_and(|prime_ms| produced_ms >= prime_ms)
             {
-                lease.release();
+                if has_lease {
+                    lease.release();
+                    has_lease = false;
+                }
                 send_worker_event_blocking(
                     &job.events,
                     &job.cancellation,
@@ -1332,11 +1315,11 @@ where
                         "preloaded producer was cancelled before promotion".to_owned(),
                     ));
                 }
-                if !lease.acquire() {
-                    return Err(MusicStreamError::StreamClosed(
-                        "producer cancelled while waiting for CPU".to_owned(),
-                    ));
-                }
+            }
+            if !has_lease && !lease.acquire() {
+                return Err(MusicStreamError::StreamClosed(
+                    "producer cancelled while waiting for CPU".to_owned(),
+                ));
             }
             Ok(())
         }) {
@@ -1701,7 +1684,7 @@ mod tests {
         let resolver = FileSourceResolver::new(
             SourceResolverConfig::default(),
             SourceRuntimeResources {
-                cache: Arc::new(std::sync::Mutex::new(SourceArtifactCache::new(1024))),
+                cache: Arc::new(Mutex::new(SourceArtifactCache::new(1024))),
                 http_downloads: Arc::new(Semaphore::new(0)),
                 http_preloads: Arc::new(Semaphore::new(0)),
                 tempfile_budget: Arc::new(Semaphore::new(256)),

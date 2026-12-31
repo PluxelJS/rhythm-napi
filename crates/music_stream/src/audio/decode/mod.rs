@@ -91,7 +91,7 @@ impl DecoderBackend for MemoryDecoder {
         Ok(DecodePoll::End)
     }
 }
-pub struct SymphoniaFileDecoder {
+struct SymphoniaDecoderCore {
     format: SymphoniaFormatReader,
     decoder: PacketAudioDecoder,
     track_id: u32,
@@ -99,48 +99,13 @@ pub struct SymphoniaFileDecoder {
     decode_errors: DecodeErrorBudget,
     recycled_samples: Vec<f32>,
 }
-impl std::fmt::Debug for SymphoniaFileDecoder {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SymphoniaFileDecoder")
-            .field("track_id", &self.track_id)
-            .finish_non_exhaustive()
-    }
-}
-pub struct SymphoniaStreamDecoder {
-    format: SymphoniaFormatReader,
-    decoder: PacketAudioDecoder,
-    track_id: u32,
-    replay_gain: Option<ReplayGainMetadata>,
-    decode_errors: DecodeErrorBudget,
-    recycled_samples: Vec<f32>,
-}
-impl std::fmt::Debug for SymphoniaStreamDecoder {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SymphoniaStreamDecoder")
-            .field("track_id", &self.track_id)
-            .finish_non_exhaustive()
-    }
-}
-impl SymphoniaFileDecoder {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        use std::fs::File;
 
-        use symphonia::core::formats::probe::Hint;
-        use symphonia::core::io::MediaSourceStream;
-
-        let path = path.as_ref();
-        let file =
-            File::open(path).map_err(|error| MusicStreamError::InvalidSource(error.to_string()))?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-        let mut hint = Hint::new();
-        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
-            hint.with_extension(extension);
-        }
-
-        let (format, decoder, track_id, replay_gain) = open_symphonia_decoder(mss, &hint)?;
+impl SymphoniaDecoderCore {
+    fn open(
+        mss: symphonia::core::io::MediaSourceStream<'static>,
+        hint: &symphonia::core::formats::probe::Hint,
+    ) -> Result<Self> {
+        let (format, decoder, track_id, replay_gain) = open_symphonia_decoder(mss, hint)?;
         Ok(Self {
             format,
             decoder,
@@ -149,12 +114,6 @@ impl SymphoniaFileDecoder {
             decode_errors: DecodeErrorBudget::default(),
             recycled_samples: Vec::new(),
         })
-    }
-
-    pub fn open_at(path: impl AsRef<Path>, start_position_ms: u64) -> Result<Self> {
-        let mut decoder = Self::open(path)?;
-        decoder.seek_to_ms(start_position_ms)?;
-        Ok(decoder)
     }
 
     fn seek_to_ms(&mut self, start_position_ms: u64) -> Result<()> {
@@ -178,8 +137,7 @@ impl SymphoniaFileDecoder {
         self.decoder.reset()?;
         Ok(())
     }
-}
-impl DecoderBackend for SymphoniaFileDecoder {
+
     fn poll_decode(&mut self) -> Result<DecodePoll> {
         poll_symphonia_decode(
             &mut self.format,
@@ -199,6 +157,70 @@ impl DecoderBackend for SymphoniaFileDecoder {
         self.replay_gain
     }
 }
+
+pub struct SymphoniaFileDecoder(SymphoniaDecoderCore);
+
+impl std::fmt::Debug for SymphoniaFileDecoder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SymphoniaFileDecoder")
+            .field("track_id", &self.0.track_id)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct SymphoniaStreamDecoder(SymphoniaDecoderCore);
+
+impl std::fmt::Debug for SymphoniaStreamDecoder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SymphoniaStreamDecoder")
+            .field("track_id", &self.0.track_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SymphoniaFileDecoder {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        use std::fs::File;
+
+        use symphonia::core::formats::probe::Hint;
+        use symphonia::core::io::MediaSourceStream;
+
+        let path = path.as_ref();
+        let file =
+            File::open(path).map_err(|error| MusicStreamError::InvalidSource(error.to_string()))?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+        let mut hint = Hint::new();
+        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+            hint.with_extension(extension);
+        }
+
+        SymphoniaDecoderCore::open(mss, &hint).map(Self)
+    }
+
+    pub fn open_at(path: impl AsRef<Path>, start_position_ms: u64) -> Result<Self> {
+        let mut decoder = Self::open(path)?;
+        decoder.0.seek_to_ms(start_position_ms)?;
+        Ok(decoder)
+    }
+}
+
+impl DecoderBackend for SymphoniaFileDecoder {
+    fn poll_decode(&mut self) -> Result<DecodePoll> {
+        self.0.poll_decode()
+    }
+
+    fn recycle(&mut self, chunk: DecodedChunk) {
+        self.0.recycle(chunk);
+    }
+
+    fn replay_gain_metadata(&self) -> Option<ReplayGainMetadata> {
+        self.0.replay_gain_metadata()
+    }
+}
+
 impl SymphoniaStreamDecoder {
     pub fn open(
         reader: impl Read + Send + Sync + 'static,
@@ -212,35 +234,21 @@ impl SymphoniaStreamDecoder {
             hint.with_extension(extension);
         }
         let mss = MediaSourceStream::new(Box::new(ReadOnlySource::new(reader)), Default::default());
-        let (format, decoder, track_id, replay_gain) = open_symphonia_decoder(mss, &hint)?;
-        Ok(Self {
-            format,
-            decoder,
-            track_id,
-            replay_gain,
-            decode_errors: DecodeErrorBudget::default(),
-            recycled_samples: Vec::new(),
-        })
+        SymphoniaDecoderCore::open(mss, &hint).map(Self)
     }
 }
+
 impl DecoderBackend for SymphoniaStreamDecoder {
     fn poll_decode(&mut self) -> Result<DecodePoll> {
-        poll_symphonia_decode(
-            &mut self.format,
-            &mut self.decoder,
-            self.track_id,
-            &mut self.replay_gain,
-            &mut self.decode_errors,
-            &mut self.recycled_samples,
-        )
+        self.0.poll_decode()
     }
 
     fn recycle(&mut self, chunk: DecodedChunk) {
-        recycle_symphonia_chunk(&mut self.recycled_samples, chunk);
+        self.0.recycle(chunk);
     }
 
     fn replay_gain_metadata(&self) -> Option<ReplayGainMetadata> {
-        self.replay_gain
+        self.0.replay_gain_metadata()
     }
 }
 fn open_symphonia_decoder(
